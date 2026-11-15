@@ -14,6 +14,10 @@ The ACTION list in the format is built from the action ids permitted
 for THIS call: a normal call shows the regular catalog minus actions
 still locked by XP; a restricted call (allowed_actions) shows only the
 given ones.
+
+Memory use: the chat history is capped to the last MAX_HISTORY_MESSAGES
+messages (the session is rebuilt from the trimmed history), and every
+image is downscaled to MAX_IMAGE_SIZE before it enters the chat.
 """
 
 from datetime import datetime
@@ -45,6 +49,9 @@ MODEL_NAME = "gemini-3.5-flash-lite"
 MAX_RETRIES = 3
 RETRY_DELAY = 2
 
+MAX_HISTORY_MESSAGES = 20
+MAX_IMAGE_SIZE = (1280, 720)
+
 
 class GeminiWorker:
 
@@ -57,20 +64,50 @@ class GeminiWorker:
         model_name=MODEL_NAME
     ):
         self.client = genai.Client(api_key=GEMINI_KEY)
+        self.model_name = model_name
         self.mood = mood_controller or mood
         self.memory = memory_manager or MemoryManager()
         self.tts = tts_worker or shared_tts_worker
         self.search_image = image_search or default_image_search
         self.parser = ResponseParser()
 
-        self.chat = self.client.chats.create(
-            model=model_name,
+        self.chat = self._create_chat()
+
+        self._request_count = 0
+
+    def _create_chat(self, history=None):
+        return self.client.chats.create(
+            model=self.model_name,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTIONS,
             ),
+            history=history,
         )
 
-        self._request_count = 0
+    def _trim_history(self):
+        history = self.chat.get_history(curated=True)
+
+        if len(history) <= MAX_HISTORY_MESSAGES:
+            return
+
+        trimmed = history[-MAX_HISTORY_MESSAGES:]
+
+        while trimmed and trimmed[0].role != "user":
+            trimmed = trimmed[1:]
+
+        self.chat = self._create_chat(trimmed)
+
+    @staticmethod
+    def _shrink_image(image):
+        if image is None:
+            return None
+
+        if image.width <= MAX_IMAGE_SIZE[0] and image.height <= MAX_IMAGE_SIZE[1]:
+            return image
+
+        shrunk = image.copy()
+        shrunk.thumbnail(MAX_IMAGE_SIZE)
+        return shrunk
 
     def run(self, user_text=None, image=None, full_context=False, allowed_actions=None):
         """
@@ -84,6 +121,9 @@ class GeminiWorker:
         """
         try:
             self._request_count += 1
+
+            image = self._shrink_image(image)
+            self._trim_history()
 
             prompt = self._build_prompt(user_text, full_context, allowed_actions)
             print(prompt)

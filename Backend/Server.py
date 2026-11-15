@@ -27,6 +27,8 @@ one endpoint + one Unity listener script, instead of growing this file
 into a monolith.
 """
 
+import os
+import tempfile
 import threading
 import time
 from collections import deque
@@ -67,62 +69,105 @@ def health():
 
 
 # ---------------------------------------------------------------------
-# Image serving (Orchestrator -> Unity's ImageHolder)
+# Image/audio serving (Orchestrator -> Unity)
 # ---------------------------------------------------------------------
-# A response with action="SHOWIMAGE" carries a LOCAL file path
-# (image_path) rather than a URL — boredom_monitor.py is the only
-# source of that today. Unity can't fetch a Windows filesystem path
-# directly, so it's registered here under a one-time id and served
-# back over HTTP; the response that actually reaches Unity gets an
-# "image" URL instead of the raw path.
+# A response carries LOCAL file paths (image_path, audio_path) rather
+# than URLs. Unity can't fetch a Windows filesystem path directly, so
+# each is registered here under a one-time id and served back over
+# HTTP; the response that actually reaches Unity gets a URL instead.
+#
+# Files inside the OS temp folder (TTS wavs, downloaded images) are
+# deleted once served, or by the sweeper if Unity never fetched them.
+# Anything outside it (e.g. a real image from the user's Downloads,
+# sent by BoredomInteraction) is never touched.
+
+PENDING_TTL_SECONDS = 600
+SWEEP_INTERVAL_SECONDS = 120
+
+_TEMP_DIR = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+
+
+def _delete_if_temp(path):
+    if not os.path.normcase(os.path.abspath(path)).startswith(_TEMP_DIR + os.sep):
+        return
+
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 _pending_images_lock = threading.Lock()
-_pending_images = {}  # image_id -> local file path
+_pending_images = {}  # image_id -> (local file path, registered_at)
 
 
 def _register_image(path):
     image_id = uuid.uuid4().hex
 
     with _pending_images_lock:
-        _pending_images[image_id] = path
+        _pending_images[image_id] = (path, time.time())
 
     return image_id
 
 
-
 _pending_audio_lock = threading.Lock()
-_pending_audio = {}  # audio_id -> local file path
+_pending_audio = {}  # audio_id -> (local file path, registered_at)
 
 
 def _register_audio(path):
     audio_id = uuid.uuid4().hex
 
     with _pending_audio_lock:
-        _pending_audio[audio_id] = path
+        _pending_audio[audio_id] = (path, time.time())
 
     return audio_id
+
+
+def _sweep_stale_files():
+    while True:
+        time.sleep(SWEEP_INTERVAL_SECONDS)
+        cutoff = time.time() - PENDING_TTL_SECONDS
+
+        for lock, pending in (
+            (_pending_images_lock, _pending_images),
+            (_pending_audio_lock, _pending_audio),
+        ):
+            with lock:
+                stale_ids = [key for key, (_, registered_at) in pending.items() if registered_at < cutoff]
+                stale_paths = [pending.pop(key)[0] for key in stale_ids]
+
+            for path in stale_paths:
+                _delete_if_temp(path)
+
 
 @app.route("/image/<image_id>", methods=["GET"])
 def image(image_id):
     with _pending_images_lock:
-        path = _pending_images.pop(image_id, None)
+        entry = _pending_images.pop(image_id, None)
 
-    if not path:
+    if not entry or not os.path.isfile(entry[0]):
         return "", 404
 
-    return send_file(path, conditional=False)
+    path = entry[0]
+    file_response = send_file(path, conditional=False)
+    file_response.call_on_close(lambda: _delete_if_temp(path))
+
+    return file_response
 
 
 @app.route("/audio/<audio_id>", methods=["GET"])
 def audio(audio_id):
     with _pending_audio_lock:
-        path = _pending_audio.pop(audio_id, None)
+        entry = _pending_audio.pop(audio_id, None)
 
-    if not path:
+    if not entry or not os.path.isfile(entry[0]):
         return "", 404
 
-    return send_file(path, mimetype="audio/wav", conditional=False)
+    path = entry[0]
+    file_response = send_file(path, mimetype="audio/wav", conditional=False)
+    file_response.call_on_close(lambda: _delete_if_temp(path))
+
+    return file_response
 
 
 @app.route("/debug_tts", methods=["GET"])
@@ -420,10 +465,12 @@ if __name__ == "__main__":
     orchestrator.start()
     passive_monitor.start()
     one_time_manager.start()
+    persistent_reminder_manager.start()
+    threading.Thread(target=_sweep_stale_files, daemon=True, name="TempFileSweeper").start()
 
-    # Flask needs to run on its own thread: start_input_window (below)
-    # blocks the main thread with the Qt event loop until the window is
-    # closed, and that has to be the LAST thing called on it.
+    # Flask needs to run on its own thread: run_app (below) blocks the
+    # main thread with the Qt event loop, and that has to be the LAST
+    # thing called on it.
     flask_thread = threading.Thread(
         target=lambda: app.run(host="127.0.0.1", port=5000, use_reloader=False),
         daemon=True,
@@ -437,13 +484,3 @@ if __name__ == "__main__":
     # they're expected to answer. Any other time, it only opens via the
     # hotkey.
     run_app(process_question, open_automatically=boot_manager.is_waiting_for_name())
-
-
-
-
-
-if __name__ == "__main__":
-    orchestrator.start()
-    passive_monitor.start()
-    one_time_manager.start()
-    persistent_reminder_manager.start()

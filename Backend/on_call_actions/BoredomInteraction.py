@@ -9,6 +9,10 @@ search, but the whole point here is reacting to something already
 sitting on the user's disk, so that resolution is bypassed and the
 local file is injected directly.
 
+The Downloads scan is bounded (entry/image caps) and cached for
+CACHE_SECONDS, and runs inside the queued builder rather than on the
+thread that triggered the escalation.
+
 Same reasoning as on_call_actions/LowerBrightnessVolume.py for living
 outside MoodController: keeps the controller focused on tracking/
 thresholding mood values, not owning every side effect a threshold
@@ -20,7 +24,9 @@ throughout — Reminder.py, EXPManager.py, MoodController's own
 anger/energy escalations).
 """
 
+import os
 import random
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -28,20 +34,49 @@ from PIL import Image
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 DOWNLOADS_FOLDER = Path(r"D:\Downloads")
 
+CACHE_SECONDS = 600
+MAX_IMAGES_CACHED = 2000
+MAX_ENTRIES_SCANNED = 50000
+
+_cache = {"scanned_at": 0.0, "paths": []}
+
+
+def _scan_images():
+    paths = []
+    scanned = 0
+
+    for root, _dirs, files in os.walk(DOWNLOADS_FOLDER):
+        for name in files:
+            scanned += 1
+
+            if os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS:
+                paths.append(os.path.join(root, name))
+
+            if len(paths) >= MAX_IMAGES_CACHED or scanned >= MAX_ENTRIES_SCANNED:
+                return paths
+
+    return paths
+
 
 def _pick_random_image_from_disk():
     if not DOWNLOADS_FOLDER.is_dir():
         return None
 
-    candidates = [
-        path for path in DOWNLOADS_FOLDER.rglob("*")
-        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
-    ]
+    if time.time() - _cache["scanned_at"] > CACHE_SECONDS:
+        _cache["paths"] = _scan_images()
+        _cache["scanned_at"] = time.time()
 
-    if not candidates:
-        return None
+    paths = _cache["paths"]
 
-    return random.choice(candidates)
+    while paths:
+        choice = random.choice(paths)
+
+        if os.path.isfile(choice):
+            return Path(choice)
+
+        paths.remove(choice)
+
+    return None
 
 
 def fire(mood):
@@ -58,26 +93,25 @@ def fire(mood):
     from ai.core.GeminiWorker import worker
     from ai.MoodController import MoodVariant
 
-    image_path = _pick_random_image_from_disk()
-
-    if not image_path:
-        print("[BoredomInteraction] No image found in the Downloads folder or its subfolders — skipping.")
-        mood._boredom_alert_firing = False
-        return
-
-    print(f"[BoredomInteraction] Boredom at {mood.boredom}, commenting on: {image_path}")
-
     def builder():
         try:
-            image = Image.open(image_path)
-            result = worker.run(
-                user_text="""
-                [SYSTEM MESSAGE: you are too bored. Pick your evil action.
-                SHOWIMAGE: comment on this image you found on the user's downloads]
-                """,
-                image=image,
-                allowed_actions={"SHOWIMAGE"},
-            )
+            image_path = _pick_random_image_from_disk()
+
+            if not image_path:
+                print("[BoredomInteraction] No image found in the Downloads folder or its subfolders — skipping.")
+                return None
+
+            print(f"[BoredomInteraction] Boredom at {mood.boredom}, commenting on: {image_path}")
+
+            with Image.open(image_path) as image:
+                result = worker.run(
+                    user_text="""
+                    [SYSTEM MESSAGE: you are too bored. Pick your evil action.
+                    SHOWIMAGE: comment on this image you found on the user's downloads]
+                    """,
+                    image=image,
+                    allowed_actions={"SHOWIMAGE"},
+                )
 
             result["action"] = "SHOWIMAGE"
             result["image_path"] = str(image_path)

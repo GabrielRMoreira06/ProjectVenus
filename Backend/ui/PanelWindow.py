@@ -141,7 +141,6 @@ class PanelWindow(QWidget):
         self._mood_timer = QTimer(self)
         self._mood_timer.timeout.connect(self._refresh_mood)
         self._mood_timer.start(MOOD_REFRESH_INTERVAL_MS)
-        self._refresh_mood()
 
     def _on_theme_changed(self):
         self._apply_window_style()
@@ -265,6 +264,9 @@ class PanelWindow(QWidget):
         self.profile_section.set_avatar_image(image_path)
 
     def _refresh_mood(self):
+        if not self.isVisible():
+            return
+
         self.profile_section.update_mood(mood.anger, mood.energy, mood.boredom, mood.affection)
         self._refresh_exp()
 
@@ -349,6 +351,7 @@ class PanelWindow(QWidget):
         self.raise_()
         self.activateWindow()
         self._force_foreground()
+        self._refresh_mood()
 
 
 def start_panel_window(process_question, hotkey="ctrl+alt+h"):

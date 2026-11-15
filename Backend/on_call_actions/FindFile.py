@@ -15,11 +15,15 @@ list of matches is handed back as text for Venus to relay.
 
 find_file() is meant to be slow-tolerant: Server.py always runs it on
 its own thread, never inside Orchestrator's worker thread, so a full
-multi-drive scan doesn't stall anything else queued up behind it.
+multi-drive scan doesn't stall anything else queued up behind it. It
+is still bounded: the whole search (all stages together) stops after
+SEARCH_TIME_LIMIT_SECONDS or MAX_MATCHES matches, whichever comes
+first, and says so in its result.
 """
 
 import os
 import subprocess
+import time
 
 import psutil
 
@@ -34,6 +38,8 @@ IGNORED_FOLDER_NAMES = (
 )
 
 MAX_RESULTS_LISTED = 20
+MAX_MATCHES = 200
+SEARCH_TIME_LIMIT_SECONDS = 30
 
 
 def find_file(result):
@@ -48,6 +54,7 @@ def find_file(result):
     if not query or query == "none":
         return "No search term was provided, so no search was run."
 
+    deadline = time.monotonic() + SEARCH_TIME_LIMIT_SECONDS
     home = os.path.expanduser("~")
 
     main_folders = [
@@ -58,40 +65,45 @@ def find_file(result):
         r"D:\Downloads",
     ]
 
-    matches = _search_folders(main_folders, query)
+    matches, stopped_early = _search_folders(main_folders, query, deadline)
 
     # Fallback 1: everything else directly under the user's profile.
-    if not matches:
+    if not matches and not stopped_early:
         try:
             other_folders = [
                 os.path.join(home, item)
                 for item in os.listdir(home)
                 if os.path.isdir(os.path.join(home, item))
             ]
-            matches = _search_folders(other_folders, query)
+            matches, stopped_early = _search_folders(other_folders, query, deadline)
         except (PermissionError, OSError):
             pass
 
     # Fallback 2: last resort, every drive on the machine (C:\, D:\, ...).
-    if not matches:
+    if not matches and not stopped_early:
         drive_roots = _get_drive_roots()
-        matches = _search_folders(
-            drive_roots, query, ignored=_build_ignored_folders(drive_roots)
+        matches, stopped_early = _search_folders(
+            drive_roots, query, deadline, ignored=_build_ignored_folders(drive_roots)
         )
 
+    incomplete_note = (
+        f" (the search was cut short after {SEARCH_TIME_LIMIT_SECONDS}s or {MAX_MATCHES} matches, so results may be incomplete)"
+        if stopped_early else ""
+    )
+
     if not matches:
-        return f"No files matching '{query}' were found on the user's computer."
+        return f"No files matching '{query}' were found on the user's computer{incomplete_note}."
 
     if len(matches) == 1:
         _reveal_in_explorer(matches[0])
-        return f"Found 1 file matching '{query}': {matches[0]}. Opened it in Explorer for the user."
+        return f"Found 1 file matching '{query}': {matches[0]}. Opened it in Explorer for the user.{incomplete_note}"
 
     shown = matches[:MAX_RESULTS_LISTED]
     listing = "\n".join(shown)
     remaining = len(matches) - len(shown)
     truncated_note = f"\n(+{remaining} more not shown)" if remaining > 0 else ""
 
-    return f"Found {len(matches)} files matching '{query}':\n{listing}{truncated_note}"
+    return f"Found {len(matches)} files matching '{query}'{incomplete_note}:\n{listing}{truncated_note}"
 
 
 def _get_drive_roots():
@@ -118,7 +130,12 @@ def _build_ignored_folders(drive_roots):
     }
 
 
-def _search_folders(folders, query, ignored=None):
+def _search_folders(folders, query, deadline, ignored=None):
+    """
+    Returns (matches, stopped_early). stopped_early is True when the
+    shared deadline passed or MAX_MATCHES was reached before the walk
+    finished.
+    """
     ignored = ignored or set()
     visited = set()
     matches = []
@@ -136,6 +153,9 @@ def _search_folders(folders, query, ignored=None):
 
         try:
             for root, dirs, files in os.walk(folder):
+                if time.monotonic() > deadline:
+                    return matches, True
+
                 dirs[:] = [
                     d for d in dirs
                     if os.path.normcase(os.path.join(root, d)) not in ignored
@@ -145,10 +165,13 @@ def _search_folders(folders, query, ignored=None):
                     if query in name.lower():
                         matches.append(os.path.join(root, name))
 
+                        if len(matches) >= MAX_MATCHES:
+                            return matches, True
+
         except (PermissionError, OSError):
             continue
 
-    return matches
+    return matches, False
 
 
 def _reveal_in_explorer(path):

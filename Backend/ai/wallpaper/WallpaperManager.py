@@ -9,6 +9,12 @@ set_enabled() is what the toggle calls; release() frees a video's file
 before it's deleted. Pauses per monitor while a maximized/fullscreen
 window covers it.
 
+The mpv players are created once and never terminated at runtime:
+terminate() on the Qt thread deadlocks against mpv's embedded window
+(and, since the window lives inside Explorer's WorkerW, hangs the
+desktop with it). stop() just unloads the file and hides the windows;
+play() shows them again. shutdown() terminates them, only at app quit.
+
 Needs libmpv-2.dll (or mpv-2.dll) in Backend/ — pip install python-mpv pywin32
 """
 
@@ -16,6 +22,8 @@ import ctypes
 import locale
 import os
 import random
+import threading
+import time
 from ctypes import wintypes
 
 from config import DATA_DIR
@@ -32,6 +40,8 @@ from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import QWidget
 
 CHECK_INTERVAL_MS = 1000
+SHUTDOWN_TIMEOUT_SECONDS = 2
+RECOVER_COOLDOWN_SECONDS = 10
 DEBUG = False
 
 IGNORE_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
@@ -114,7 +124,7 @@ def _get_covered_monitors(ignore_hwnds):
 
 class _MonitorWallpaper:
 
-    def __init__(self, hmonitor, rect, workerw, video_path):
+    def __init__(self, hmonitor, rect, workerw):
         self.hmonitor = hmonitor
         self.rect = rect
         self.workerw = workerw
@@ -131,8 +141,16 @@ class _MonitorWallpaper:
         self.hwnd = int(self.container.winId())
         self._embed_into_desktop()
 
-        self.player = mpv.MPV(
+        self.video_path = None
+        self._last_recover = 0.0
+        self.player = self._create_player()
+
+    def _create_player(self):
+        # idle="yes": without it libmpv treats "stop" (and any failed or
+        # finished playback) like "quit" and shuts the whole core down.
+        return mpv.MPV(
             wid=str(self.hwnd),
+            idle="yes",
             loop_file="inf",
             mute="yes",
             hwdec="auto-safe",
@@ -143,9 +161,10 @@ class _MonitorWallpaper:
             input_default_bindings="no",
             input_vo_keyboard="no",
             cursor_autohide="no",
+            demuxer_max_bytes="32MiB",
+            demuxer_max_back_bytes="8MiB",
             log_handler=print if DEBUG else None,
         )
-        self.set_video(video_path)
 
     def _embed_into_desktop(self):
         win32gui.SetParent(self.hwnd, self.workerw)
@@ -162,19 +181,72 @@ class _MonitorWallpaper:
             | win32con.SWP_FRAMECHANGED | win32con.SWP_SHOWWINDOW,
         )
 
-    def set_video(self, video_path):
+    def _play(self, video_path):
         self.player.pause = False
         self.player.play(video_path)
 
-    def set_pause(self, should_pause):
-        if bool(self.player.pause) != should_pause:
-            self.player.pause = should_pause
+    def set_video(self, video_path):
+        self.video_path = video_path
+        self.container.show()
 
-    def close(self):
         try:
-            self.player.terminate()
+            self._play(video_path)
+        except mpv.ShutdownError:
+            self._last_recover = 0.0
+            self._recover()
+
+    def unload(self):
+        self.video_path = None
+
+        try:
+            self.player.command("stop")
         except Exception:
             pass
+        self.container.hide()
+
+    def set_pause(self, should_pause):
+        try:
+            if bool(self.player.pause) != should_pause:
+                self.player.pause = should_pause
+        except mpv.ShutdownError:
+            self._recover()
+
+    def _recover(self):
+        now = time.monotonic()
+
+        if now - self._last_recover < RECOVER_COOLDOWN_SECONDS:
+            return
+
+        self._last_recover = now
+        print("[WallpaperManager] mpv core shut down — recreating the player.")
+
+        try:
+            self.player = self._create_player()
+
+            if self.video_path:
+                self._play(self.video_path)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def shutdown(self):
+        try:
+            win32gui.SetParent(self.hwnd, 0)
+        except Exception:
+            pass
+
+        self.container.hide()
+
+        def terminate():
+            try:
+                self.player.terminate()
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=terminate, daemon=True)
+        thread.start()
+        thread.join(SHUTDOWN_TIMEOUT_SECONDS)
+
         self.container.close()
 
 
@@ -207,7 +279,7 @@ class WallpaperManager:
             self.stop()
             return
 
-        if self.wallpapers:
+        if self.current_path:
             return
 
         try:
@@ -225,16 +297,7 @@ class WallpaperManager:
             print(f"[WallpaperManager] File not found: '{video_path}'.")
             return
 
-        if not self.wallpapers:
-            self._launch(video_path)
-            return
-
-        print(f"[WallpaperManager] Switching to '{video_path}'.")
-
-        for wallpaper in self.wallpapers:
-            wallpaper.set_video(video_path)
-
-        self.current_path = video_path
+        self._launch(video_path)
 
     def release(self, video_path):
         """
@@ -242,7 +305,7 @@ class WallpaperManager:
         switches to another library video, or stops if there's none,
         so mpv lets go of the file.
         """
-        if not self.wallpapers or not self._same_file(self.current_path, video_path):
+        if not self.current_path or not self._same_file(self.current_path, video_path):
             return
 
         others = [v for v in self.store.get_all()
@@ -265,12 +328,17 @@ class WallpaperManager:
         # python-mpv requires LC_NUMERIC "C", and Qt can override it.
         locale.setlocale(locale.LC_NUMERIC, "C")
 
-        workerw = _find_workerw()
-        self.wallpapers = [
-            _MonitorWallpaper(hmon, rect, workerw, video_path)
-            for hmon, rect in _list_monitors()
-        ]
-        self.own_hwnds = {w.hwnd for w in self.wallpapers}
+        if not self.wallpapers:
+            workerw = _find_workerw()
+            self.wallpapers = [
+                _MonitorWallpaper(hmon, rect, workerw)
+                for hmon, rect in _list_monitors()
+            ]
+            self.own_hwnds = {w.hwnd for w in self.wallpapers}
+
+        for wallpaper in self.wallpapers:
+            wallpaper.set_video(video_path)
+
         self.current_path = video_path
 
         if self._timer is None:
@@ -283,9 +351,20 @@ class WallpaperManager:
             self._timer.stop()
 
         for wallpaper in self.wallpapers:
-            wallpaper.close()
+            wallpaper.unload()
+
+        self.current_path = None
+
+    def shutdown(self):
+        """App quit only — the one place mpv players are terminated."""
+        if self._timer is not None:
+            self._timer.stop()
+
+        for wallpaper in self.wallpapers:
+            wallpaper.shutdown()
 
         self.wallpapers = []
+        self.own_hwnds = set()
         self.current_path = None
 
     def _check_monitors(self):

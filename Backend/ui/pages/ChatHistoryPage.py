@@ -28,6 +28,8 @@ THUMBNAIL_MAX_SIZE = (200, 150)
 CHAT_BG_COLOR = "#080108"
 TOP_FADE_HEIGHT = 80
 
+MAX_BUBBLES = 100
+
 
 class FadeOverlay(QWidget):
     """Gradient that goes from opaque (top) to transparent (bottom).
@@ -233,9 +235,15 @@ class ChatHistoryPage(QWidget):
         )
 
         self.messages_layout.addWidget(bubble)
-        # rangeChanged (connected in _build_chat_area) now handles scrolling,
-        # so the previous QTimer.singleShot(0, self._scroll_to_bottom) call
-        # is no longer needed here.
+        self._trim_bubbles()
+
+    def _trim_bubbles(self):
+        # Index 0 is the top stretch, so the oldest bubble is at index 1.
+        while self.messages_layout.count() - 1 > MAX_BUBBLES:
+            item = self.messages_layout.takeAt(1)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
 
     def _scroll_to_bottom(self):
         scrollbar = self.chat_scroll.verticalScrollBar()
