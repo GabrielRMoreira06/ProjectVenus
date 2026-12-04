@@ -52,6 +52,7 @@ from ui.PanelWindow import avatar_signals, panel_signals
 from ui.componenets.DeadLine import deadline_signals
 from ui.componenets.Notepad import AUTOSAVE_PATH as NOTEPAD_AUTOSAVE_PATH, notepad_signals
 import ai.IgnoreTracker
+import Monitors.MeetUser  # side-effect import: subscribes MeetUserTracker to chat_history
 from ui.componenets.StickyNote import sticky_note_signals
 
 app = Flask(__name__)
