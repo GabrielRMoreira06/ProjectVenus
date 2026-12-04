@@ -11,7 +11,7 @@ VALID_ACTIONS = {
     "NONE", "STEALMOUSE", "SHOWIMAGE", "ALLOWPET", "FINDFILE",
     "KEYBOARDCONTROL", "SCREAM", "REMINDER", "FLIP", "ORGANIZEFILES",
     "JUDGE", "CLEANDISK", "DEADPIXEL", "LOWERBRIGHTNESS", "NOTEPAD", "DICE",
-    "PONG", "INTERNETCHECK", "STICKYNOTE",
+    "PONG", "INTERNETCHECK", "STICKYNOTE", "LOFI",
 }
 
 VALID_ANIMATIONS = {"NONE", "IDLE", "WORKING", "RELAXING"}
@@ -33,7 +33,6 @@ FIELDS = {
     "REMINDER_MINUTES": ("reminder_minutes", "NONE"),
     "SELECT_DAYS": ("select_days", "NONE"),
     "REMINDER_TIME": ("reminder_time", "NONE"),
-    "UPDATE_PROFILE_PICTURE": ("update_profile_picture", "NONE"),
     "UPDATE_UI_THEME": ("update_ui_theme", "NONE"),
     "EDIT_CONTENT": ("edit_content", "NONE"),
     "NOTE_CONTENT": ("note_content", "NONE"),

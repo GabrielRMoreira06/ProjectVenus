@@ -228,7 +228,12 @@ def toggle_panel():
 _response_lock = threading.Lock()
 _response_queue = deque()
 
-
+MOOD_AVATAR = {
+    ("BOREDOM", "INCREASE"): "BORED",
+    ("ENERGY", "DECREASE"): "POUTY",
+    ("ANGER", "INCREASE"): "ANGER",
+    ("AFFECTION", "INCREASE"): "POUTY",
+}
 def queue_response(result):
     """
     Registered as Orchestrator's `on_result` callback (see below) — this
@@ -268,9 +273,11 @@ def queue_response(result):
     if update_ui_theme in Theme.THEME_ALIASES:
         Theme.set_theme(Theme.THEME_ALIASES[update_ui_theme])
 
-    update_profile_picture = result.pop("update_profile_picture", "NONE")
-    if update_profile_picture != "NONE":
-        avatar_signals.mood_changed.emit(update_profile_picture)
+    avatar = MOOD_AVATAR.get(
+        ((result.get("mood_variant") or "").upper(), (result.get("mood_shift") or "").upper()),
+        "NORMAL",
+    )
+    avatar_signals.mood_changed.emit(avatar)
 
     edit_content = result.pop("edit_content", "NONE")
     if edit_content != "NONE":

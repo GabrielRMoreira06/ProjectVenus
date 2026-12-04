@@ -94,6 +94,7 @@ ACTION_CATALOG = {
     "NOTEPAD": ("Notepad", "Reads what's written in your notepad, and can rewrite its content."),
     "DICE": ("Dice roll", "Rolls a physical die on screen and reports what it landed on."),
     "INTERNETCHECK": ("Internet check", "Tests your ping, download and upload speed."),
+    "LOFI": ("Lo-fi stream", "Opens a 24/7 lo-fi stream on YouTube Music in your browser."),
 }
 
 DEFAULT_VOICE_VOLUME = 100

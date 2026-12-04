@@ -28,6 +28,7 @@ from on_call_actions.Reminder import set_reminder
 from on_call_actions.CleanDIsk import clean_disk
 from on_call_actions.Notepad import read_notepad
 from on_call_actions.InternetCheck import internet_check
+from on_call_actions.LoFi import lofi
 
 ON_CALL_ACTIONS = {
     "FINDFILE": find_file,
@@ -37,4 +38,5 @@ ON_CALL_ACTIONS = {
     "CLEANDISK": clean_disk,
     "NOTEPAD": read_notepad,
     "INTERNETCHECK": internet_check,
+    "LOFI": lofi,
 }

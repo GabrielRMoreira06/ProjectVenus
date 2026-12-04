@@ -2,9 +2,9 @@
 MessageComposer.py
 
 Reusable "type to Venus" widget: a pastable text box (Ctrl+V accepts
-an image, same as text), an emoji picker, an attach-file button, and a
-send button — all wired directly to process_question. Used in two
-places:
+an image, same as text), an emoji picker, an attach-file button, an
+on-call-actions menu, and a send button — all wired directly to
+process_question. Used in two places:
 
   - TextInput.InputWindow: a small floating popup (compact=False),
     which hides itself once a message is sent (see send_started).
@@ -18,8 +18,13 @@ with a transparent/borderless text field, meant to sit inside a
 container that already supplies its own border — see PanelWindow) and
 in what the CALLER does when send_started fires (InputWindow hides
 itself; PanelWindow does nothing extra, since it's meant to stay
-open). Emoji/attach buttons only exist in compact mode today — full
-mode (the popup) never had them, so there's nothing to wire there yet.
+open). Emoji/attach/actions buttons only exist in compact mode today —
+full mode (the popup) never had them, so there's nothing to wire there
+yet.
+
+The actions button (arrow) lists the on-call actions currently
+enabled and unlocked; picking one inserts "[action: NAME]" into the
+text field at the cursor.
 
 Attach dialog accepts images AND PDFs, but they take different paths:
 an image is opened as a PIL.Image and sent straight through to
@@ -36,11 +41,11 @@ import threading
 from pathlib import Path
 
 from PIL import Image
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QTimer, QPoint
 from PyQt6.QtGui import QImage
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QTextEdit, QPushButton, QLabel, QFileDialog,
+    QTextEdit, QPushButton, QLabel, QFileDialog, QMenu,
 )
 import qtawesome as qta
 from PyQt6.QtCore import Qt, QSize, pyqtSignal
@@ -61,6 +66,9 @@ from ui.utils.Shapes import (
 )
 from ui.utils.Spacing import SPACE_0, SPACE_XS, SPACE_SM, SPACE_MD, SPACE_LG
 from ai.tools.PdfSummarizer import pdf_summarizer
+from ai.EXPManager import exp_manager
+from on_call_actions import ON_CALL_ACTIONS
+from Preferences import preferences
 
 # Curated set rather than a full OS emoji panel — Qt has no built-in
 # emoji picker, and pulling in a native one is platform-specific for
@@ -294,6 +302,9 @@ class MessageComposer(QWidget):
         self.attach_button = QPushButton()
         self.attach_button.clicked.connect(self._open_attach_dialog)
 
+        self.actions_button = QPushButton()
+        self.actions_button.clicked.connect(self._open_actions_menu)
+
         # min_lines=1/max_lines=5: starts as a single-line bar and
         # grows upward as the user types multi-line messages, instead
         # of staying pinned at a fixed height with a scrollbar from
@@ -307,7 +318,7 @@ class MessageComposer(QWidget):
 
         # Smaller than before (was 36) so the whole bar sits closer to
         # the height of one line of text instead of towering over it.
-        for button in (self.emoji_button, self.attach_button, self.send_button):
+        for button in (self.emoji_button, self.attach_button, self.actions_button, self.send_button):
             button.setFixedSize(BUTTON_HEIGHT_SM, BUTTON_HEIGHT_SM)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -322,6 +333,7 @@ class MessageComposer(QWidget):
         bar.addWidget(self.emoji_button, alignment=Qt.AlignmentFlag.AlignVCenter)
         bar.addWidget(self.text_edit, stretch=1, alignment=Qt.AlignmentFlag.AlignVCenter)
         bar.addWidget(self.attach_button, alignment=Qt.AlignmentFlag.AlignVCenter)
+        bar.addWidget(self.actions_button, alignment=Qt.AlignmentFlag.AlignVCenter)
         bar.addWidget(self.send_button, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         outer.addLayout(bar)
@@ -390,6 +402,9 @@ class MessageComposer(QWidget):
         self.attach_button.setIcon(qta.icon("fa5s.paperclip", color=Theme.ACCENT_SOFT, color_active="white"))
         self.attach_button.setIconSize(QSize(ICON_SIZE_SM, ICON_SIZE_SM))
 
+        self.actions_button.setIcon(qta.icon("fa5s.chevron-up", color=Theme.ACCENT_SOFT, color_active="white"))
+        self.actions_button.setIconSize(QSize(ICON_SIZE_SM, ICON_SIZE_SM))
+
         self.text_edit.setStyleSheet(f"""
             QTextEdit {{
                 background-color: transparent;
@@ -403,7 +418,7 @@ class MessageComposer(QWidget):
         self.send_button.setIcon(qta.icon("fa5s.paper-plane", color="white", color_disabled="#888888"))
         self.send_button.setIconSize(QSize(ICON_SIZE_SM, ICON_SIZE_SM))
 
-        for button in (self.emoji_button, self.attach_button):
+        for button in (self.emoji_button, self.attach_button, self.actions_button):
             button.setStyleSheet(f"""
                 QPushButton {{
                     background-color: transparent;
@@ -487,6 +502,50 @@ class MessageComposer(QWidget):
 
     def _insert_emoji(self, emoji):
         self.text_edit.insertPlainText(emoji)
+        self.text_edit.setFocus()
+
+    # ------------------------------------------------------------------
+    # On-call actions menu
+    # ------------------------------------------------------------------
+
+    def _available_actions(self):
+        return [
+            action_id for action_id in ON_CALL_ACTIONS
+            if preferences.is_action_enabled(action_id)
+            and exp_manager.is_unlocked("action", action_id)
+        ]
+
+    def _open_actions_menu(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu {{
+                background-color: {Theme.BG_SURFACE};
+                color: white;
+                border: {BORDER_THIN}px solid {Theme.ACCENT};
+                border-radius: {RADIUS_SM}px;
+                padding: {SPACE_XS}px;
+            }}
+            QMenu::item {{
+                padding: {SPACE_SM}px {SPACE_LG}px;
+                border-radius: {RADIUS_SM}px;
+            }}
+            QMenu::item:selected {{ background-color: {Theme.ACCENT}; }}
+            QMenu::item:disabled {{ color: {Theme.ACCENT_SOFT}; }}
+        """)
+
+        actions = self._available_actions()
+
+        if not actions:
+            menu.addAction("No actions available").setEnabled(False)
+
+        for action_id in actions:
+            menu.addAction(action_id, lambda a=action_id: self._insert_action(a))
+
+        anchor = self.actions_button.mapToGlobal(self.actions_button.rect().topLeft())
+        menu.exec(QPoint(anchor.x(), anchor.y() - menu.sizeHint().height() - SPACE_SM))
+
+    def _insert_action(self, action_id):
+        self.text_edit.insertPlainText(f"[action: {action_id}]")
         self.text_edit.setFocus()
 
     # ------------------------------------------------------------------
